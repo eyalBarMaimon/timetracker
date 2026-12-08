@@ -82,7 +82,7 @@ git commit -m "v1.x.x: description"
 git push origin main
 ```
 
-Remember to bump `APP_VERSION` in `app.js` (line 15) with every push.
+Remember to bump `APP_VERSION` in `app.js` and the `?v=` on `app.js` / `style.css` in `index.html` with every push (so browsers load the new files instead of a cached copy).
 
 ---
 

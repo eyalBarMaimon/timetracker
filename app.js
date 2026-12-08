@@ -19,7 +19,7 @@ function getBusiness() {
   return Object.assign({}, DEFAULT_DATA.settings.business, data.settings.business || {});
 }
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.5.1';
 const CURRENCIES = ['ILS','USD','EUR','GBP','JPY','CHF','CAD','AUD','SEK','NOK','DKK','PLN','CZK','HUF','RON'];
 const CURRENCY_SYMBOLS = { ILS:'₪', USD:'$', EUR:'€', GBP:'£', JPY:'¥', CHF:'Fr', CAD:'CA$', AUD:'A$', SEK:'kr', NOK:'kr', DKK:'kr', PLN:'zł', CZK:'Kč', HUF:'Ft', RON:'lei' };
 const CATEGORY_ICONS = { travel:'✈', software:'💻', hardware:'🖥', hosting:'☁', food:'🍔', accommodation:'🏨', phone:'📱', other:'📦' };
@@ -1786,9 +1786,13 @@ function buildTimesheetHTML(entries, scope = reportScope()) {
 }
 
 async function exportTimesheetPDF() {
-  const entries = getFilteredEntries();
-  if (!entries.length) { alert('No time entries in the current report to export.'); return; }
-  await renderHtmlToPDF(buildTimesheetHTML(entries), `Timesheet - ${reportFileTag()}.pdf`, 'Timesheet', 'export-timesheet-btn');
+  try {
+    const entries = getFilteredEntries();
+    if (!entries.length) { alert('No time entries in the current report to export.'); return; }
+    await renderHtmlToPDF(buildTimesheetHTML(entries), `Timesheet - ${reportFileTag()}.pdf`, 'Timesheet', 'export-timesheet-btn');
+  } catch (e) {
+    alert('Timesheet export failed: ' + (e && e.message ? e.message : e));
+  }
 }
 
 async function exportPDF() {
