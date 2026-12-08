@@ -1262,3 +1262,13 @@ input[type="date"], input[type="datetime-local"] { color-scheme: dark; }
 .invoice-pdf-bar { display: flex; gap: 10px; align-items: center; justify-content: flex-end; }
 .invoice-pdf-bar .form-select { width: auto; }
 textarea.form-input { resize: vertical; font-family: inherit; }
+
+/* Detailed timesheet card (Reports) */
+.ts-card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.ts-card-head h3 { margin: 0; }
+.ts-card-actions { display: flex; gap: 8px; }
+.timesheet-table td { white-space: nowrap; }
+.timesheet-table td:last-child { white-space: normal; min-width: 180px; }
+.timesheet-table .ts-day { color: var(--text3); font-size: 12px; }
+.timesheet-table .ts-day-total td { background: var(--bg3, rgba(255,255,255,.04)); font-weight: 600; }
+.timesheet-table .ts-grand-total td { font-weight: 700; border-top: 2px solid var(--accent, #f97316); }

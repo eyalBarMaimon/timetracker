@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TimeTracker</title>
-<link rel="stylesheet" href="style.css?v=1.5.1">
+<link rel="stylesheet" href="style.css?v=1.6.0">
 <!-- Chart.js -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <!-- Dropbox SDK -->
@@ -202,19 +202,27 @@
       </div>
     </div>
 
-    <!-- Description Breakdown -->
-    <div class="chart-card">
-      <h3>By Description</h3>
-      <table id="desc-table" class="data-table">
+    <!-- Detailed timesheet -->
+    <div class="chart-card table-card">
+      <div class="ts-card-head">
+        <h3>Timesheet</h3>
+        <div class="ts-card-actions">
+          <button type="button" class="btn-secondary ts-save-pdf">↓ Save PDF</button>
+          <button type="button" class="btn-secondary ts-save-csv">↓ Save CSV</button>
+        </div>
+      </div>
+      <table id="timesheet-table" class="data-table timesheet-table">
         <thead>
           <tr>
-            <th>Description</th>
+            <th>Date</th>
+            <th>Start</th>
+            <th>End</th>
             <th>Duration</th>
-            <th>Amount</th>
-            <th>%</th>
+            <th>Project</th>
+            <th>Description</th>
           </tr>
         </thead>
-        <tbody id="desc-table-body"></tbody>
+        <tbody id="timesheet-table-body"></tbody>
       </table>
     </div>
   </section>
@@ -660,6 +668,6 @@
 <!-- Add Expense shortcut (floating, visible on Timer/Entries tabs) -->
 <button id="fab-expense" class="fab hidden" title="Add Expense">🧾+</button>
 
-<script src="app.js?v=1.5.1"></script>
+<script src="app.js?v=1.6.0"></script>
 </body>
 </html>

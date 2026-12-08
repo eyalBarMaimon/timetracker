@@ -19,7 +19,7 @@ function getBusiness() {
   return Object.assign({}, DEFAULT_DATA.settings.business, data.settings.business || {});
 }
 
-const APP_VERSION = '1.5.1';
+const APP_VERSION = '1.6.0';
 const CURRENCIES = ['ILS','USD','EUR','GBP','JPY','CHF','CAD','AUD','SEK','NOK','DKK','PLN','CZK','HUF','RON'];
 const CURRENCY_SYMBOLS = { ILS:'₪', USD:'$', EUR:'€', GBP:'£', JPY:'¥', CHF:'Fr', CAD:'CA$', AUD:'A$', SEK:'kr', NOK:'kr', DKK:'kr', PLN:'zł', CZK:'Kč', HUF:'Ft', RON:'lei' };
 const CATEGORY_ICONS = { travel:'✈', software:'💻', hardware:'🖥', hosting:'☁', food:'🍔', accommodation:'🏨', phone:'📱', other:'📦' };
@@ -1441,7 +1441,7 @@ function renderReports() {
 
   renderDailyChart(entries, start, end);
   renderProjectTable(entries, expenses, disp);
-  renderDescTable(entries, disp);
+  renderTimesheetTable(entries);
 }
 
 function renderDailyChart(entries, start, end) {
@@ -1592,28 +1592,25 @@ function renderProjectTable(entries, expenses) {
   tbody.innerHTML = html;
 }
 
-function renderDescTable(entries) {
-  const total = totalEntrySec(entries);
-  const groups = {};
-  entries.forEach(e => {
-    const key = e.note || '__none__';
-    if (!groups[key]) groups[key] = { sec: 0, amount: 0 };
-    const sec2 = durationSec(e.start, e.end);
-    groups[key].sec += sec2;
-    const native = entryAmount(e);
-    if (native) {
-      const disp = data.settings.displayCurrency;
-      groups[key].amount += fxConvert(native, getClientRate(e.projectId).currency, disp, e.fxSnapshot) ?? native;
-    }
-  });
-
-  const tbody = document.getElementById('desc-table-body');
-  tbody.innerHTML = Object.entries(groups).sort((a,b) => b[1].sec - a[1].sec).map(([key, g]) => `<tr>
-    <td>${key === '__none__' ? '<span style="color:var(--text3)">Without description</span>' : esc(key)}</td>
-    <td class="mono">${fmtDuration(g.sec)}</td>
-    <td class="mono">${g.amount > 0 ? fmtMoney(g.amount, data.settings.displayCurrency) : '—'}</td>
-    <td>${total > 0 ? (g.sec / total * 100).toFixed(1) + '%' : '0%'}</td>
-  </tr>`).join('');
+// Detailed timesheet table on the Reports tab: one row per entry, daily totals
+function renderTimesheetTable(entries) {
+  const tbody = document.getElementById('timesheet-table-body');
+  if (!tbody) return;
+  const days = timesheetDays(entries);
+  if (!days.length) {
+    tbody.innerHTML = '<tr><td colspan="6" style="color:var(--text3)">No time entries in this range.</td></tr>';
+    return;
+  }
+  const total = days.reduce((s, d) => s + d.sec, 0);
+  tbody.innerHTML = days.map(d => d.rows.map((r, i) => `<tr>
+      <td class="ts-date">${i === 0 ? `${fmtDate(d.date)} <span class="ts-day">${dayName(d.date)}</span>` : ''}</td>
+      <td class="mono">${esc(r.start)}</td>
+      <td class="mono">${esc(r.end)}</td>
+      <td class="mono">${fmtHM(r.sec)}</td>
+      <td dir="auto">${esc(r.project)}</td>
+      <td dir="auto">${esc(r.desc) || '<span style="color:var(--text3)">—</span>'}${r.billable ? '' : ' <span class="ts-day">(non-billable)</span>'}</td>
+    </tr>`).join('') + `<tr class="ts-day-total"><td colspan="3">Total ${fmtDate(d.date)}</td><td class="mono">${fmtHM(d.sec)}</td><td colspan="2"></td></tr>`
+  ).join('') + `<tr class="ts-grand-total"><td colspan="3">Total</td><td class="mono">${fmtHM(total)}</td><td colspan="2">${(total / 3600).toFixed(2)} h</td></tr>`;
 }
 
 // ── Export ────────────────────────────────────────────────────────────────────
@@ -2813,6 +2810,8 @@ function bindEvents() {
   document.getElementById('export-csv-btn').addEventListener('click', exportCSV);
   document.getElementById('export-pdf-btn').addEventListener('click', exportPDF);
   document.getElementById('export-timesheet-btn').addEventListener('click', exportTimesheetPDF);
+  document.querySelectorAll('.ts-save-pdf').forEach(b => b.addEventListener('click', exportTimesheetPDF));
+  document.querySelectorAll('.ts-save-csv').forEach(b => b.addEventListener('click', exportCSV));
 
   // Invoice
   document.getElementById('new-invoice-btn').addEventListener('click', openNewInvoiceModal);
