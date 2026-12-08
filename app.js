@@ -8,11 +8,18 @@ const DEFAULT_DATA = {
   settings: {
     baseCurrency: 'ILS', displayCurrency: 'ILS', fxMarkup: 4,
     weekStartDay: 'sunday', dropboxConnected: false, dropboxAppKey: '',
-    invoiceCounter: 0, invoiceYear: 0
+    invoiceCounter: 0, invoiceYear: 0,
+    business: { name: '', taxId: '', address: '', contact: '', payment: '', footer: '',
+                title: 'Invoice', dueDays: 30, vatPct: 0 }
   }
 };
 
-const APP_VERSION = '1.2.1';
+// Business details with defaults filled in (older data files have no `business`)
+function getBusiness() {
+  return Object.assign({}, DEFAULT_DATA.settings.business, data.settings.business || {});
+}
+
+const APP_VERSION = '1.5.0';
 const CURRENCIES = ['ILS','USD','EUR','GBP','JPY','CHF','CAD','AUD','SEK','NOK','DKK','PLN','CZK','HUF','RON'];
 const CURRENCY_SYMBOLS = { ILS:'₪', USD:'$', EUR:'€', GBP:'£', JPY:'¥', CHF:'Fr', CAD:'CA$', AUD:'A$', SEK:'kr', NOK:'kr', DKK:'kr', PLN:'zł', CZK:'Kč', HUF:'Ft', RON:'lei' };
 const CATEGORY_ICONS = { travel:'✈', software:'💻', hardware:'🖥', hosting:'☁', food:'🍔', accommodation:'🏨', phone:'📱', other:'📦' };
@@ -56,6 +63,10 @@ function durationSec(start, end) {
 }
 function isoNow() { const n = new Date(); return new Date(n - n.getTimezoneOffset() * 60000).toISOString().slice(0, 19); }
 function isoDate(dt) { return dt ? dt.slice(0, 10) : ''; }
+// YYYY-MM-DD in the device's local time zone (toISOString() is UTC and shifts dates in Israel)
+function localISODate(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 function toDatetimeLocal(iso) { return iso ? iso.slice(0, 16) : ''; }
 function fromDatetimeLocal(val) { return val ? val + ':00' : ''; }
 
@@ -93,7 +104,7 @@ function closeDatePicker() {
 function renderDatePicker() {
   const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
   const DAYS = ['Su','Mo','Tu','We','Th','Fr','Sa'];
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localISODate();
   const selStart = reportRange.start;
   const selEnd   = reportRange.end;
 
@@ -175,13 +186,13 @@ function totalEntrySec(entries) { return entries.reduce((s,e) => s + durationSec
 
 // ── FX Rates ─────────────────────────────────────────────────────────────────
 async function fetchFxRates(base, date) {
-  const d = date || new Date().toISOString().slice(0, 10);
+  const d = date || localISODate();
   const cacheKey = `fx_rate_${base}_${d}`;
   const cached = JSON.parse(localStorage.getItem(cacheKey) || 'null');
   if (cached && (Date.now() - cached.fetchedAt < 60 * 60 * 1000)) return cached.rates;
 
   try {
-    const url = `https://api.frankfurter.dev/v1/${d === new Date().toISOString().slice(0,10) ? 'latest' : d}?base=${base}`;
+    const url = `https://api.frankfurter.dev/v1/${d === localISODate() ? 'latest' : d}?base=${base}`;
     const resp = await fetch(url);
     if (!resp.ok) throw new Error('FX fetch failed');
     const json = await resp.json();
@@ -196,7 +207,7 @@ async function fetchFxRates(base, date) {
 
 async function buildFxSnapshot(base, date) {
   const rates = await fetchFxRates(base, date);
-  const markup = data.settings.fxMarkup || 4;
+  const markup = data.settings.fxMarkup ?? 4;   // ?? so a 0% markup is respected
   const displayCurrency = data.settings.displayCurrency || 'USD';
   const midpoint = rates ? (rates[displayCurrency] || 1) : 1;
   const effectiveRate = midpoint * (1 + markup / 100);
@@ -215,9 +226,65 @@ function convertAmount(amount, fxSnap, displayCurrency) {
   return amount * rate;
 }
 
+// Rate from → to using a snapshot's table (rates are "1 base = X currency").
+function crossRate(base, rates, from, to) {
+  const r = c => (c === base ? 1 : rates && rates[c]);
+  const a = r(from), b = r(to);
+  return a && b ? b / a : null;
+}
+
+// Fallback: any cached rate table on this device that knows both currencies
+function cachedCrossRate(from, to) {
+  try {
+    if (typeof localStorage.length !== 'number') return null;
+    let best = null, bestDate = '';
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      const m = k && k.match(/^fx_rate_([A-Z]{3})_(\d{4}-\d{2}-\d{2})$/);
+      if (!m || m[2] < bestDate) continue;
+      const cached = JSON.parse(localStorage.getItem(k) || 'null');
+      const r = cached && crossRate(m[1], cached.rates, from, to);
+      if (r) { best = r; bestDate = m[2]; }
+    }
+    return best;
+  } catch { return null; }
+}
+
+// Convert between any two currencies. Uses the item's own snapshot (rate of its
+// date) when it has both currencies, otherwise the newest cached rates.
+// Markup is applied only when a real conversion happens. Returns null if no rate is known.
+function fxConvert(amount, from, to, snap) {
+  if (!amount || !from || !to || from === to) return amount;
+  const markupPct = snap && snap.markupPct != null ? snap.markupPct : (data.settings.fxMarkup ?? 4);
+  let r = snap && snap.rates ? crossRate(snap.base, snap.rates, from, to) : null;
+  if (r == null) r = cachedCrossRate(from, to);
+  return r == null ? null : amount * r * (1 + markupPct / 100);
+}
+
+// Amount of a time entry in its client's currency (0 if not billable or no rate)
+function entryAmount(e) {
+  if (!e.billable) return 0;
+  const { rate } = getClientRate(e.projectId);
+  return rate ? (durationSec(e.start, e.end) / 3600) * rate : 0;
+}
+
 // ── Persistence ───────────────────────────────────────────────────────────────
+let _quotaWarned = false;
 function saveLocal() {
-  localStorage.setItem('timetracker_data', JSON.stringify(data));
+  try {
+    localStorage.setItem('timetracker_data', JSON.stringify(data));
+    _quotaWarned = false;
+    return true;
+  } catch (e) {
+    // Usually QuotaExceededError (≈5MB limit) — most often caused by receipt images
+    if (!_quotaWarned) {
+      _quotaWarned = true;
+      alert('Could not save on this device — browser storage is full.\n' +
+            'Remove some receipt images (or large expenses) and try again.' +
+            (dropboxClient ? '\nYour changes will still be synced to Dropbox.' : ''));
+    }
+    return false;
+  }
 }
 
 function loadLocal() {
@@ -273,7 +340,7 @@ function initDropbox() {
   }
 }
 
-function dropboxOAuth() {
+async function dropboxOAuth() {
   // Read directly from the input so a click right after typing works (no race with 'change' event)
   const keyInput = document.getElementById('dropbox-app-key');
   const key = (keyInput ? keyInput.value.trim() : '') || data.settings.dropboxAppKey || '';
@@ -289,12 +356,18 @@ function dropboxOAuth() {
 
   const redirectUri = location.origin + location.pathname;
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
-  const challenge = verifier; // plain PKCE (no SHA-256 needed for App folder apps)
+  // PKCE S256: send only the SHA-256 hash of the verifier; fall back to plain if SubtleCrypto is unavailable
+  let challenge = verifier, method = 'plain';
+  if (crypto.subtle) {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+    challenge = base64url(new Uint8Array(hash));
+    method = 'S256';
+  }
   localStorage.setItem('dropbox_verifier', verifier);
   const params = new URLSearchParams({
     client_id: key, response_type: 'code',
     redirect_uri: redirectUri, token_access_type: 'offline',
-    code_challenge: challenge, code_challenge_method: 'plain'
+    code_challenge: challenge, code_challenge_method: method
   });
   window.location.href = `https://www.dropbox.com/oauth2/authorize?${params}`;
 }
@@ -323,6 +396,7 @@ async function handleDropboxCallback() {
       })
     });
     const json = await resp.json();
+    localStorage.removeItem('dropbox_verifier');   // single-use
     if (json.access_token) {
       const expiresAt = new Date(Date.now() + (json.expires_in || 14400) * 1000).toISOString();
       localStorage.setItem('dropbox_token', json.access_token);
@@ -444,7 +518,7 @@ async function dropboxSync() {
       const changed = !sameJSON(next, data);
       data = Object.assign(clone(DEFAULT_DATA), next);
       saveLocal();
-      if (changed) { renderAll(); renderSettings(); }
+      if (changed) { renderAll(); renderSettings(); syncTimerUI(); }
       break;
     }
     syncPending = false;
@@ -524,28 +598,43 @@ function startTimer() {
   };
   data.runningEntry = entry;
   localStorage.setItem('running_start', entry.start);
-  saveLocal();
   showRunningBar();
   startTick();
+  save();   // sync so other devices see the running timer
 }
 
 function stopTimer() {
   if (!data.runningEntry) return;
+  // Record the entry and clear the timer immediately (synchronously) so a
+  // second click cannot create a duplicate while the FX rate is being fetched.
   const entry = Object.assign({}, data.runningEntry, { end: isoNow() });
+  data.runningEntry = null;
+  data.entries.unshift(entry);
+  localStorage.removeItem('running_start');
+  syncTimerUI();
+  document.getElementById('timer-note').value = '';
+  setTimerProject(null);
+  renderAll();
+  save();
+  // Attach the FX snapshot in the background (works offline too — it is optional)
   buildFxSnapshot(data.settings.baseCurrency, isoDate(entry.start)).then(snap => {
-    entry.fxSnapshot = snap;
-    data.entries.unshift(entry);
-    data.runningEntry = null;
-    localStorage.removeItem('running_start');
+    const e = data.entries.find(x => x.id === entry.id);
+    if (e && !e.fxSnapshot) { e.fxSnapshot = snap; save(); }
+  }).catch(() => {});
+}
+
+// Show/hide the running bar to match data.runningEntry (it can change through sync)
+function syncTimerUI() {
+  const bar = document.getElementById('running-bar');
+  if (data.runningEntry) {
+    showRunningBar();
+    if (!timerInterval) startTick();
+  } else {
     clearInterval(timerInterval);
     timerInterval = null;
-    document.getElementById('running-bar').classList.add('hidden');
+    bar.classList.add('hidden');
     document.getElementById('start-bar').classList.remove('hidden');
-    document.getElementById('timer-note').value = '';
-    setTimerProject(null);
-    renderTimerEntries();
-    save();
-  });
+  }
 }
 
 function startTick() {
@@ -760,8 +849,8 @@ function populateFilterDropdowns() {
     const cur = el.value;
     const isInvoice = id === 'invoice-client';
     el.innerHTML = isInvoice
-      ? data.clients.map(c => `<option value="${c.id}">${c.name}</option>`).join('')
-      : `<option value="">All Clients</option>` + data.clients.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+      ? data.clients.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')
+      : `<option value="">All Clients</option>` + data.clients.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
     el.value = cur;
   });
   ['entries-filter-project', 'report-project-filter'].forEach(id => {
@@ -798,9 +887,9 @@ function openEntryModal(id) {
     const sec = durationSec(entry.start, entry.end);
     document.getElementById('entry-duration-display').textContent = fmtDuration(sec);
 
-    if (entry.fxSnapshot) {
+    const disp = data.settings.displayCurrency;
+    if (entry.fxSnapshot && entry.fxSnapshot.base !== disp) {
       const snap = entry.fxSnapshot;
-      const disp = data.settings.displayCurrency;
       document.getElementById('entry-fx-info').classList.remove('hidden');
       document.getElementById('entry-fx-info').textContent =
         `FX: ${snap.base}→${disp} @ ${snap.midpointRate?.toFixed(4)} midpoint + ${snap.markupPct}% = ${snap.effectiveRate?.toFixed(4)} (${snap.date})`;
@@ -811,40 +900,90 @@ function openEntryModal(id) {
     const now = toDatetimeLocal(isoNow());
     document.getElementById('entry-start').value = now;
     document.getElementById('entry-end').value = now;
-    document.getElementById('entry-date').value = new Date().toISOString().slice(0,10);
+    document.getElementById('entry-date').value = now.slice(0, 10);
     document.getElementById('entry-duration-display').textContent = '0:00:00';
     document.getElementById('entry-fx-info').classList.add('hidden');
   }
 
+  updateEntryDuration();
+  setModalLock('modal-entry', 'entry', entry);
   showModal('modal-entry');
+}
+
+// Items on an invoice are read-only, so the invoice and its items never disagree.
+// To change one, delete the invoice first (its items return to "uninvoiced").
+function setModalLock(modalId, prefix, item) {
+  const inv = item && item.invoiceId ? data.invoices.find(i => i.id === item.invoiceId) : null;
+  const locked = !!inv;
+  document.querySelectorAll(`#${modalId} .modal-body input, #${modalId} .modal-body select`)
+    .forEach(el => { el.disabled = locked; });
+  document.getElementById(`${prefix}-save-btn`).classList.toggle('hidden', locked);
+  if (locked) document.getElementById(`${prefix}-delete-btn`).classList.add('hidden');
+  const info = document.getElementById(`${prefix}-lock-info`);
+  if (info) {
+    info.classList.toggle('hidden', !locked);
+    info.textContent = locked
+      ? `🔒 On invoice ${inv.number} (${inv.status}). Delete that invoice to edit this item.`
+      : '';
+  }
 }
 
 function updateEntryDuration() {
   const s = document.getElementById('entry-start').value;
   const e = document.getElementById('entry-end').value;
+  const disp = document.getElementById('entry-duration-display');
+  const endEl = document.getElementById('entry-end');
+  if (s) document.getElementById('entry-date').value = s.slice(0, 10);
   if (s && e) {
-    const sec = durationSec(fromDatetimeLocal(s), fromDatetimeLocal(e));
-    document.getElementById('entry-duration-display').textContent = fmtDuration(sec);
+    const bad = new Date(e) < new Date(s);
+    disp.textContent = bad ? 'End is before start' : fmtDuration(durationSec(fromDatetimeLocal(s), fromDatetimeLocal(e)));
+    disp.classList.toggle('invalid', bad);
+    endEl.classList.toggle('invalid', bad);
   }
+}
+
+// Changing the Date field moves both start and end to that day (keeping their times)
+function onEntryDateChange() {
+  const d = document.getElementById('entry-date').value;
+  if (!d) return;
+  const startEl = document.getElementById('entry-start');
+  const endEl = document.getElementById('entry-end');
+  const s = startEl.value, e = endEl.value;
+  if (s) {
+    const dayShift = e ? Math.round((new Date(e.slice(0, 10)) - new Date(s.slice(0, 10))) / 86400000) : 0;
+    startEl.value = d + s.slice(10);
+    if (e) {
+      const endDay = new Date(d + 'T00:00:00Z');
+      endDay.setUTCDate(endDay.getUTCDate() + dayShift);
+      endEl.value = endDay.toISOString().slice(0, 10) + e.slice(10);
+    }
+  }
+  updateEntryDuration();
 }
 
 async function saveEntry() {
   const start = fromDatetimeLocal(document.getElementById('entry-start').value);
   const end = fromDatetimeLocal(document.getElementById('entry-end').value);
+  if (!start || !end) { alert('Please fill in start and end times.'); return; }
+  if (new Date(end) < new Date(start)) {
+    alert('End time is before start time — please fix the times.');
+    document.getElementById('entry-end').focus();
+    return;
+  }
   const note = document.getElementById('entry-note').value.trim();
   const projectId = document.getElementById('entry-project').value || null;
   const billable = document.getElementById('entry-billable').checked;
   const tags = document.getElementById('entry-tags').value.split(',').map(t => t.trim()).filter(Boolean);
   const dateStr = isoDate(start);
+  const existing = pendingEntryEdit ? data.entries.find(e => e.id === pendingEntryEdit) : null;
+  if (existing && existing.invoiceId) { alert('This entry is on an invoice and cannot be changed.'); return; }
 
-  let fxSnap = null;
-  try { fxSnap = await buildFxSnapshot(data.settings.baseCurrency, dateStr); } catch {}
+  // Keep the rate the entry was recorded with; only re-fetch when its date changes
+  let fxSnap = existing && existing.fxSnapshot && isoDate(existing.start) === dateStr ? existing.fxSnapshot : null;
+  if (!fxSnap) { try { fxSnap = await buildFxSnapshot(data.settings.baseCurrency, dateStr); } catch {} }
 
-  if (pendingEntryEdit) {
-    const idx = data.entries.findIndex(e => e.id === pendingEntryEdit);
-    if (idx !== -1) {
-      data.entries[idx] = Object.assign(data.entries[idx], { start, end, note, projectId, billable, tags, fxSnapshot: fxSnap });
-    }
+  if (existing) {
+    Object.assign(existing, { start, end, note, projectId, billable, tags, fxSnapshot: fxSnap });
   } else {
     data.entries.unshift({
       id: uid(), projectId, start, end, note, billable, tags,
@@ -857,11 +996,37 @@ async function saveEntry() {
 }
 
 function deleteEntry(id) {
-  if (!confirm('Delete this entry?')) return;
-  data.entries = data.entries.filter(e => e.id !== id);
+  const idx = data.entries.findIndex(e => e.id === id);
+  if (idx === -1) return;
+  const removed = data.entries[idx];
+  if (removed.invoiceId) { alert('This entry is on an invoice and cannot be deleted.'); return; }
+  data.entries.splice(idx, 1);
   closeModal('modal-entry');
   renderAll();
   save();
+  showToast('Entry deleted', () => {
+    if (!data.entries.some(e => e.id === removed.id)) data.entries.splice(Math.min(idx, data.entries.length), 0, removed);
+    renderAll();
+    save();
+  });
+}
+
+// Small bottom toast with an optional Undo action
+let _toastTimer = null;
+function showToast(msg, onUndo) {
+  let el = document.getElementById('toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast';
+    el.className = 'toast hidden';
+    document.body.appendChild(el);
+  }
+  el.innerHTML = `<span>${esc(msg)}</span>` + (onUndo ? '<button class="toast-undo">Undo</button>' : '');
+  el.classList.remove('hidden');
+  clearTimeout(_toastTimer);
+  const hide = () => el.classList.add('hidden');
+  if (onUndo) el.querySelector('.toast-undo').onclick = () => { clearTimeout(_toastTimer); hide(); onUndo(); };
+  _toastTimer = setTimeout(hide, 6000);
 }
 
 // ── Expense Modal ─────────────────────────────────────────────────────────────
@@ -870,7 +1035,7 @@ function openExpenseModal(id) {
   const exp = id ? data.expenses.find(e => e.id === id) : null;
 
   document.getElementById('expense-modal-title').textContent = exp ? 'Edit Expense' : 'Add Expense';
-  document.getElementById('expense-date').value = exp ? exp.date : new Date().toISOString().slice(0,10);
+  document.getElementById('expense-date').value = exp ? exp.date : localISODate();
   document.getElementById('expense-desc').value = exp ? (exp.description || '') : '';
   document.getElementById('expense-amount').value = exp ? exp.amount : '';
   document.getElementById('expense-billable').checked = exp ? (exp.billable !== false) : true;
@@ -891,12 +1056,15 @@ function openExpenseModal(id) {
   const preview = document.getElementById('expense-receipt-preview');
   if (exp && exp.receipt) {
     preview.classList.remove('hidden');
-    preview.innerHTML = `<img src="${exp.receipt}" alt="Receipt">`;
+    preview.innerHTML = exp.receipt.startsWith('data:image/')
+      ? `<img src="${esc(exp.receipt)}" alt="Receipt">`
+      : `<a href="${esc(exp.receipt)}" target="_blank" rel="noopener">📄 Open receipt</a>`;
   } else {
     preview.classList.add('hidden');
     preview.innerHTML = '';
   }
 
+  setModalLock('modal-expense', 'expense', exp);
   showModal('modal-expense');
 }
 
@@ -909,20 +1077,25 @@ async function saveExpense() {
   const currency = document.getElementById('expense-currency').value;
   const billable = document.getElementById('expense-billable').checked;
 
-  let receipt = pendingExpenseEdit ? (data.expenses.find(e => e.id === pendingExpenseEdit)?.receipt || '') : '';
+  const existing = pendingExpenseEdit ? data.expenses.find(e => e.id === pendingExpenseEdit) : null;
+  if (existing && existing.invoiceId) { alert('This expense is on an invoice and cannot be changed.'); return; }
+  if (!date) { alert('Please choose a date.'); return; }
+
+  let receipt = existing ? (existing.receipt || '') : '';
   const fileInput = document.getElementById('expense-receipt');
   if (fileInput.files && fileInput.files[0]) {
-    receipt = await fileToBase64(fileInput.files[0]);
+    try { receipt = await receiptToDataURL(fileInput.files[0]); }
+    catch (err) { alert(err.message); return; }
+    fileInput.value = '';
   }
 
-  let fxSnap = null;
-  try { fxSnap = await buildFxSnapshot(currency, date); } catch {}
+  // Keep the recorded rate unless the date or currency changed
+  let fxSnap = existing && existing.fxSnapshot && existing.date === date && existing.currency === currency
+    ? existing.fxSnapshot : null;
+  if (!fxSnap) { try { fxSnap = await buildFxSnapshot(currency, date); } catch {} }
 
-  if (pendingExpenseEdit) {
-    const idx = data.expenses.findIndex(e => e.id === pendingExpenseEdit);
-    if (idx !== -1) {
-      data.expenses[idx] = Object.assign(data.expenses[idx], { date, projectId, category, description, amount, currency, billable, receipt, fxSnapshot: fxSnap });
-    }
+  if (existing) {
+    Object.assign(existing, { date, projectId, category, description, amount, currency, billable, receipt, fxSnapshot: fxSnap });
   } else {
     data.expenses.push({
       id: uid(), projectId, date, category, description, amount, currency, billable, receipt,
@@ -935,11 +1108,46 @@ async function saveExpense() {
 }
 
 function deleteExpense(id) {
-  if (!confirm('Delete this expense?')) return;
-  data.expenses = data.expenses.filter(e => e.id !== id);
+  const idx = data.expenses.findIndex(e => e.id === id);
+  if (idx === -1) return;
+  const removed = data.expenses[idx];
+  if (removed.invoiceId) { alert('This expense is on an invoice and cannot be deleted.'); return; }
+  data.expenses.splice(idx, 1);
   closeModal('modal-expense');
   renderAll();
   save();
+  showToast('Expense deleted', () => {
+    if (!data.expenses.some(e => e.id === removed.id)) data.expenses.splice(Math.min(idx, data.expenses.length), 0, removed);
+    renderAll();
+    save();
+  });
+}
+
+// Images are shrunk to <=1400px JPEG so receipts don't fill browser storage
+// (~5MB) and the Dropbox sync file. PDFs are kept as-is, up to 1MB.
+async function receiptToDataURL(file) {
+  if (!file.type.startsWith('image/')) {
+    if (file.size > 1024 * 1024) throw new Error('Receipt PDF is larger than 1MB. Please attach a photo or a smaller file.');
+    return fileToBase64(file);
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error('Could not read the receipt image.'));
+      i.src = url;
+    });
+    const MAX = 1400;
+    const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.width * scale);
+    canvas.height = Math.round(img.height * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.7);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 function fileToBase64(file) {
@@ -958,6 +1166,7 @@ function openClientModal(id) {
   document.getElementById('client-name').value  = client ? client.name  : '';
   document.getElementById('client-rate').value  = client ? (client.hourlyRate || 0) : 0;
   document.getElementById('client-color').value = client ? client.color : '#4f8ef7';
+  document.getElementById('client-billing').value = client ? (client.billingInfo || '') : '';
 
   const currSel = document.getElementById('client-currency');
   currSel.innerHTML = CURRENCIES.map(c => `<option value="${c}">${c}</option>`).join('');
@@ -972,12 +1181,13 @@ function saveClient() {
   const hourlyRate = parseFloat(document.getElementById('client-rate').value) || 0;
   const currency   = document.getElementById('client-currency').value;
   const color      = document.getElementById('client-color').value;
+  const billingInfo = document.getElementById('client-billing').value.trim();
   if (!name) { alert('Client name is required.'); return; }
   if (pendingClientEdit) {
     const idx = data.clients.findIndex(c => c.id === pendingClientEdit);
-    if (idx !== -1) data.clients[idx] = Object.assign(data.clients[idx], { name, hourlyRate, currency, color });
+    if (idx !== -1) data.clients[idx] = Object.assign(data.clients[idx], { name, hourlyRate, currency, color, billingInfo });
   } else {
-    data.clients.push({ id: uid(), name, hourlyRate, currency, color });
+    data.clients.push({ id: uid(), name, hourlyRate, currency, color, billingInfo });
   }
   closeModal('modal-client');
   renderSettings();
@@ -1010,7 +1220,7 @@ function openProjectModal(id) {
 
   const clientSel = document.getElementById('project-client');
   clientSel.innerHTML = `<option value="">— No client —</option>` +
-    data.clients.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+    data.clients.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
   clientSel.value = proj ? (proj.clientId || '') : '';
 
   document.getElementById('project-delete-btn').classList.toggle('hidden', !proj);
@@ -1109,14 +1319,14 @@ function openProjectPicker(callback) {
 // ── Reports ───────────────────────────────────────────────────────────────────
 function getReportRange() {
   const today = new Date();
-  const todayStr = today.toISOString().slice(0,10);
+  const todayStr = localISODate(today);
   if (reportRange.preset === 'today') return { start: todayStr, end: todayStr };
   if (reportRange.preset === 'week') {
     const day = today.getDay();
     const startDay = data.settings.weekStartDay === 'monday' ? 1 : 0;
     const diff = (day - startDay + 7) % 7;
     const start = new Date(today); start.setDate(today.getDate() - diff);
-    return { start: start.toISOString().slice(0,10), end: todayStr };
+    return { start: localISODate(start), end: todayStr };
   }
   if (reportRange.preset === 'month') {
     return { start: todayStr.slice(0,7) + '-01', end: todayStr };
@@ -1124,7 +1334,7 @@ function getReportRange() {
   if (reportRange.preset === 'last-month') {
     const lm = new Date(today.getFullYear(), today.getMonth() - 1, 1);
     const le = new Date(today.getFullYear(), today.getMonth(), 0);
-    return { start: lm.toISOString().slice(0,10), end: le.toISOString().slice(0,10) };
+    return { start: localISODate(lm), end: localISODate(le) };
   }
   return { start: reportRange.start || todayStr.slice(0,7) + '-01', end: reportRange.end || todayStr };
 }
@@ -1185,7 +1395,7 @@ function updateReportModeUI() {
     sel.innerHTML = '<option value="">— Select Invoice —</option>' +
       invoices.map(inv => {
         const client = data.clients.find(c => c.id === inv.clientId);
-        return `<option value="${inv.id}">${inv.number} · ${client ? client.name : '—'} · ${fmtMoney(inv.totalNative, inv.currency)}</option>`;
+        return `<option value="${inv.id}">${esc(inv.number)} · ${client ? esc(client.name) : '—'} · ${fmtMoney(invoiceGrandTotal(inv), inv.currency)}</option>`;
       }).join('');
     if (prev && invoices.find(i => i.id === prev)) sel.value = prev;
     reportInvoiceId = sel.value || null;
@@ -1224,12 +1434,8 @@ function renderReports() {
   const disp = data.settings.displayCurrency;
   let totalAmount = 0;
   entries.forEach(e => {
-    const { rate } = getClientRate(e.projectId);
-    if (rate) {
-      const hrs = durationSec(e.start, e.end) / 3600;
-      const native = hrs * rate;
-      totalAmount += convertAmount(native, e.fxSnapshot, disp) || native;
-    }
+    const native = entryAmount(e);   // billable only, in the client's currency
+    if (native) totalAmount += fxConvert(native, getClientRate(e.projectId).currency, disp, e.fxSnapshot) ?? native;
   });
   document.getElementById('kpi-amount').textContent = `${currSym(disp)} ${totalAmount.toLocaleString('en-US', {maximumFractionDigits:0})}`;
 
@@ -1322,13 +1528,10 @@ function renderProjectTable(entries, expenses) {
     const proj   = getProject(pid);
     const client = proj ? getClient(proj.clientId) : null;
     const sec      = totalEntrySec(group.entries);
-    const hrs      = sec / 3600;
     const { rate, currency } = getClientRate(pid);
-    const nativeTime = hrs * rate;
-    const nativeExp  = group.expenses.filter(e => e.billable).reduce((s, e) => {
-      if (e.currency === currency) return s + e.amount;
-      return s + (convertAmount(e.amount, e.fxSnapshot, currency) || e.amount);
-    }, 0);
+    const nativeTime = rate ? group.entries.reduce((s, e) => s + entryAmount(e), 0) : 0;
+    const nativeExp  = group.expenses.filter(e => e.billable).reduce((s, e) =>
+      s + (fxConvert(e.amount, e.currency, currency, e.fxSnapshot) ?? e.amount), 0);
     const nativeTotal = nativeTime + nativeExp;
     const pct = totalSec > 0 ? (sec / totalSec * 100) : 0;
     return { pid, proj, client, sec, pct, nativeTime, nativeExp, nativeTotal, currency };
@@ -1397,36 +1600,38 @@ function renderDescTable(entries) {
     if (!groups[key]) groups[key] = { sec: 0, amount: 0 };
     const sec2 = durationSec(e.start, e.end);
     groups[key].sec += sec2;
-    const { rate } = getClientRate(e.projectId);
-    if (rate) groups[key].amount += (sec2 / 3600) * rate;
+    const native = entryAmount(e);
+    if (native) {
+      const disp = data.settings.displayCurrency;
+      groups[key].amount += fxConvert(native, getClientRate(e.projectId).currency, disp, e.fxSnapshot) ?? native;
+    }
   });
 
   const tbody = document.getElementById('desc-table-body');
   tbody.innerHTML = Object.entries(groups).sort((a,b) => b[1].sec - a[1].sec).map(([key, g]) => `<tr>
     <td>${key === '__none__' ? '<span style="color:var(--text3)">Without description</span>' : esc(key)}</td>
     <td class="mono">${fmtDuration(g.sec)}</td>
-    <td class="mono">${g.amount > 0 ? fmtMoney(g.amount, data.settings.baseCurrency) : '—'}</td>
+    <td class="mono">${g.amount > 0 ? fmtMoney(g.amount, data.settings.displayCurrency) : '—'}</td>
     <td>${total > 0 ? (g.sec / total * 100).toFixed(1) + '%' : '0%'}</td>
   </tr>`).join('');
 }
 
 // ── Export ────────────────────────────────────────────────────────────────────
 function exportCSV() {
-  const entries = getFilteredEntries();
+  const entries = getFilteredEntries().slice().sort((a, b) => a.start < b.start ? -1 : 1);
   const disp = data.settings.displayCurrency;
-  const rows = [['Date','Project','Client','Description','Start','End','Duration','Billable','Native Amount','Native Currency','Display Amount','Display Currency','FX Rate','Payment Status']];
+  const rows = [['Date','Day','Project','Client','Description','Start Time','End Time','Duration','Hours','Billable','Native Amount','Native Currency','Display Amount','Display Currency','FX Rate','Payment Status']];
   entries.forEach(e => {
     const p = getProject(e.projectId);
     const c = p ? getClient(p.clientId) : null;
-    const { rate: clientRate, currency: clientCur } = getClientRate(e.projectId);
+    const { currency: clientCur } = getClientRate(e.projectId);
     const sec = durationSec(e.start, e.end);
-    const hrs = sec / 3600;
-    const native = clientRate ? hrs * clientRate : 0;
-    const dispAmt = convertAmount(native, e.fxSnapshot, disp) || native;
-    const fxRate = e.fxSnapshot?.effectiveRate || '';
+    const native = entryAmount(e);
+    const dispAmt = fxConvert(native, clientCur, disp, e.fxSnapshot) ?? native;
+    const fxRate = native ? (dispAmt / native).toFixed(4) : '';
     rows.push([
-      isoDate(e.start), p?.name || '', c?.name || '',
-      e.note || '', e.start, e.end, fmtDuration(sec),
+      isoDate(e.start), dayName(e.start), p?.name || '', c?.name || '',
+      e.note || '', clockTime(e.start), clockTimeRel(e.start, e.end), fmtDuration(sec), (sec / 3600).toFixed(2),
       e.billable ? 'Yes' : 'No',
       native.toFixed(2), clientCur,
       dispAmt.toFixed(2), disp, fxRate,
@@ -1434,7 +1639,156 @@ function exportCSV() {
     ]);
   });
   const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
-  downloadFile(csv, 'timetracker_export.csv', 'text/csv');
+  // BOM so Excel opens Hebrew text correctly
+  downloadFile('\uFEFF' + csv, `timesheet_${reportFileTag()}.csv`, 'text/csv;charset=utf-8');
+}
+
+// ── Detailed timesheet ───────────────────────────────────────────────────────
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function dayName(iso) { return iso ? DAY_NAMES[new Date(iso.slice(0, 10) + 'T00:00:00').getDay()] : ''; }
+function clockTime(iso) { return iso ? iso.slice(11, 16) : ''; }
+// End time; adds "+Nd" when the entry ends on a later day than it started
+function clockTimeRel(start, end) {
+  if (!end) return '';
+  const days = Math.round((new Date(isoDate(end) + 'T00:00:00') - new Date(isoDate(start) + 'T00:00:00')) / 86400000);
+  return clockTime(end) + (days > 0 ? ` (+${days}d)` : '');
+}
+function fmtHM(seconds) {
+  const m = Math.round((seconds || 0) / 60);
+  return `${Math.floor(m / 60)}:${fmt2(m % 60)}`;
+}
+
+// What the report currently shows, as text (for the timesheet header and file name)
+function reportScope() {
+  if (reportMode === 'uninvoiced') return { period: 'Uninvoiced billable time', client: '', project: '' };
+  if (reportMode === 'invoice') {
+    const inv = data.invoices.find(i => i.id === reportInvoiceId);
+    const c = inv ? getClient(inv.clientId) : null;
+    return { period: inv ? `Invoice ${inv.number}` : '', client: c ? c.name : '', project: '' };
+  }
+  const { start, end } = getReportRange();
+  const c = reportFilters.client ? getClient(reportFilters.client) : null;
+  const p = reportFilters.project ? getProject(reportFilters.project) : null;
+  return {
+    period: start === end ? fmtDate(start) : `${fmtDate(start)} – ${fmtDate(end)}`,
+    client: c ? c.name : (p ? (getClient(p.clientId)?.name || '') : ''),
+    project: p ? p.name : '',
+    start, end,
+  };
+}
+function reportFileTag() {
+  const sc = reportScope();
+  const safe = s => String(s || '').replace(/[\\/:*?"<>|]+/g, '').trim();
+  const parts = [sc.client, sc.project].filter(Boolean).map(safe);
+  if (reportMode === 'normal') parts.push(sc.start === sc.end ? sc.start : `${sc.start}_${sc.end}`);
+  else if (reportMode === 'invoice') parts.push(safe(sc.period));
+  else parts.push('uninvoiced');
+  return parts.join(' - ').replace(/\s+/g, ' ') || localISODate();
+}
+
+// One row per entry, oldest first, grouped by day
+function timesheetDays(entries) {
+  const days = [];
+  entries.slice().sort((a, b) => a.start < b.start ? -1 : 1).forEach(e => {
+    const date = isoDate(e.start);
+    let day = days[days.length - 1];
+    if (!day || day.date !== date) { day = { date, sec: 0, rows: [] }; days.push(day); }
+    const p = getProject(e.projectId);
+    const sec = durationSec(e.start, e.end);
+    day.sec += sec;
+    day.rows.push({
+      start: clockTime(e.start), end: clockTimeRel(e.start, e.end), sec,
+      project: p ? p.name : '—', client: p ? (getClient(p.clientId)?.name || '') : '',
+      desc: e.note || '', billable: !!e.billable,
+    });
+  });
+  return days;
+}
+
+function buildTimesheetHTML(entries, scope = reportScope()) {
+  const biz = getBusiness();
+  const days = timesheetDays(entries);
+  const total = days.reduce((s, d) => s + d.sec, 0);
+  const billable = totalEntrySec(entries.filter(e => e.billable));
+  const showClient = !scope.client && new Set(days.flatMap(d => d.rows.map(r => r.client))).size > 1;
+  const cols = showClient ? 7 : 6;
+
+  const body = days.map(d => d.rows.map((r, i) => `<tr class="pdf-keep">
+      <td class="c-date">${i === 0 ? `${fmtDate(d.date)} <span class="muted">${dayName(d.date)}</span>` : ''}</td>
+      <td class="c-time">${esc(r.start)}</td>
+      <td class="c-time">${esc(r.end)}</td>
+      <td class="c-num">${fmtHM(r.sec)}</td>
+      ${showClient ? `<td dir="auto">${esc(r.client)}</td>` : ''}
+      <td dir="auto">${esc(r.project)}</td>
+      <td class="c-desc" dir="auto">${esc(r.desc)}${r.billable ? '' : ' <span class="muted">(non-billable)</span>'}</td>
+    </tr>`).join('') + `<tr class="day-total pdf-keep"><td colspan="3">Total ${fmtDate(d.date)}</td><td class="c-num">${fmtHM(d.sec)}</td><td colspan="${cols - 4}"></td></tr>`
+  ).join('');
+
+  const byProject = {};
+  entries.forEach(e => { const n = getProject(e.projectId)?.name || '—'; byProject[n] = (byProject[n] || 0) + durationSec(e.start, e.end); });
+  const projRows = Object.entries(byProject).sort((a, b) => b[1] - a[1])
+    .map(([n, sec]) => `<tr><td dir="auto">${esc(n)}</td><td class="c-num">${fmtHM(sec)}</td><td class="c-num">${(sec / 3600).toFixed(2)}</td></tr>`).join('');
+
+  return `<div class="ts-pdf">
+  <style>
+    .ts-pdf { width: 794px; box-sizing: border-box; padding: 48px 44px 36px; background: #fff; color: #1f1f24;
+              font-family: 'Segoe UI', Arial, 'Helvetica Neue', sans-serif; font-size: 12px; line-height: 1.4; }
+    .ts-pdf * { box-sizing: border-box; }
+    .ts-pdf .top { display: flex; justify-content: space-between; gap: 24px; align-items: flex-start; }
+    .ts-pdf h1 { margin: 0; font-size: 26px; color: #f97316; font-weight: 700; }
+    .ts-pdf .biz { font-size: 15px; font-weight: 700; text-align: right; }
+    .ts-pdf .muted { color: #6b6b76; }
+    .ts-pdf .meta { margin-top: 10px; border-collapse: collapse; }
+    .ts-pdf .meta td { padding: 1px 14px 1px 0; }
+    .ts-pdf .meta td:first-child { color: #6b6b76; }
+    .ts-pdf table.rows { width: 100%; border-collapse: collapse; margin-top: 22px; }
+    .ts-pdf table.rows th { text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: .5px; color: #6b6b76;
+                            border-bottom: 2px solid #1f1f24; padding: 6px 5px; }
+    .ts-pdf table.rows td { padding: 6px 5px; border-bottom: 1px solid #ececf0; vertical-align: top; }
+    .ts-pdf .c-date { width: 104px; white-space: nowrap; }
+    .ts-pdf .c-time { width: 70px; white-space: nowrap; }
+    .ts-pdf .c-num { text-align: right; white-space: nowrap; width: 62px; }
+    .ts-pdf th.c-num { text-align: right; }
+    .ts-pdf .day-total td { background: #f6f6f8; font-weight: 600; border-bottom: 1px solid #d8d8de; }
+    .ts-pdf .summary { display: flex; justify-content: space-between; gap: 32px; margin-top: 24px; align-items: flex-start; }
+    .ts-pdf .summary table { border-collapse: collapse; }
+    .ts-pdf .summary td, .ts-pdf .summary th { padding: 4px 8px; border-bottom: 1px solid #ececf0; text-align: left; }
+    .ts-pdf .summary th { font-size: 10.5px; text-transform: uppercase; color: #6b6b76; }
+    .ts-pdf .grand td { font-size: 15px; font-weight: 700; border: none; padding: 3px 8px; }
+    .ts-pdf .grand td:first-child { color: #6b6b76; font-weight: 400; font-size: 12px; }
+  </style>
+  <div class="top pdf-keep">
+    <div>
+      <h1>Timesheet</h1>
+      <table class="meta">
+        ${scope.period ? `<tr><td>Period</td><td>${esc(scope.period)}</td></tr>` : ''}
+        ${scope.client ? `<tr><td>Client</td><td dir="auto"><strong>${esc(scope.client)}</strong></td></tr>` : ''}
+        ${scope.project ? `<tr><td>Project</td><td dir="auto">${esc(scope.project)}</td></tr>` : ''}
+        <tr><td>Generated</td><td>${fmtDate(localISODate())}</td></tr>
+      </table>
+    </div>
+    <div class="biz" dir="auto">${esc(biz.name)}${biz.contact ? `<div class="muted" style="font-weight:400;font-size:11.5px">${esc(biz.contact).replace(/\n/g, '<br>')}</div>` : ''}</div>
+  </div>
+  ${days.length ? `<table class="rows">
+    <thead><tr><th>Date</th><th>Start</th><th>End</th><th class="c-num">Duration</th>${showClient ? '<th>Client</th>' : ''}<th>Project</th><th>Description</th></tr></thead>
+    <tbody>${body}</tbody>
+  </table>
+  <div class="summary pdf-keep">
+    <table><thead><tr><th>Project</th><th class="c-num">Time</th><th class="c-num">Hours</th></tr></thead><tbody>${projRows}</tbody></table>
+    <table>
+      <tr class="grand"><td>Total</td><td class="c-num">${fmtHM(total)} h</td></tr>
+      <tr class="grand"><td>Decimal</td><td class="c-num">${(total / 3600).toFixed(2)} h</td></tr>
+      ${billable !== total ? `<tr class="grand"><td>Billable</td><td class="c-num">${fmtHM(billable)} h</td></tr>` : ''}
+      <tr class="grand"><td>Entries</td><td class="c-num">${entries.length}</td></tr>
+    </table>
+  </div>` : '<p class="muted" style="margin-top:24px">No time entries in this range.</p>'}
+</div>`;
+}
+
+async function exportTimesheetPDF() {
+  const entries = getFilteredEntries();
+  if (!entries.length) { alert('No time entries in the current report to export.'); return; }
+  await renderHtmlToPDF(buildTimesheetHTML(entries), `Timesheet - ${reportFileTag()}.pdf`, 'Timesheet', 'export-timesheet-btn');
 }
 
 async function exportPDF() {
@@ -1477,7 +1831,7 @@ function renderInvoices() {
   const list = document.getElementById('invoices-list');
   let invoices = data.invoices;
   if (invoiceFilter !== 'all') invoices = invoices.filter(inv => inv.status === invoiceFilter);
-  invoices = invoices.sort((a,b) => (b.sentAt || b.id) < (a.sentAt || a.id) ? -1 : 1);
+  invoices = invoices.slice().sort((a,b) => (b.sentAt || b.id) < (a.sentAt || a.id) ? -1 : 1);
 
   if (!invoices.length) {
     list.innerHTML = '<div class="empty-state"><div class="empty-icon">🧾</div>No invoices yet.</div>';
@@ -1491,7 +1845,7 @@ function renderInvoices() {
     return `<div class="invoice-row ${inv.status === 'paid' ? 'paid' : ''} ${overdue ? 'overdue' : ''}" data-inv="${inv.id}">
       <span class="invoice-number">${esc(inv.number)}</span>
       <span class="invoice-client">${client ? esc(client.name) : '—'}</span>
-      <span class="invoice-amount">${fmtMoney(inv.totalNative, inv.currency)}</span>
+      <span class="invoice-amount">${fmtMoney(invoiceGrandTotal(inv), inv.currency)}</span>
       <span class="invoice-status status-${inv.status}">
         ${inv.status === 'paid' ? '✓' : inv.status === 'sent' ? '●' : '○'} ${inv.status.toUpperCase()}
       </span>
@@ -1533,15 +1887,23 @@ function openInvoiceDetail(id) {
     <div style="color:var(--text3);font-size:12px">${esc(inv.number)} · ${inv.status.toUpperCase()} · ${inv.sentAt ? new Date(inv.sentAt).toLocaleDateString() : '—'}</div>
   </div>`;
 
+  // Amounts frozen when the invoice was created (older invoices: recompute)
+  const lineAmt = (type, item) => {
+    const stored = inv.lines && inv.lines[type + ':' + item.id];
+    if (stored != null) return stored;
+    return type === 'entry' ? entryAmount(item)
+      : (fxConvert(item.amount, item.currency, inv.currency, item.fxSnapshot) ?? item.amount);
+  };
+
   if (timeEntries.length) {
-    html += `<div class="invoice-detail-section"><h4>Time Entries</h4>`;
+    const totalSec = totalEntrySec(timeEntries);
+    html += `<div class="invoice-detail-section"><h4>Time Entries · ${fmtDuration(totalSec)} (${(totalSec / 3600).toFixed(2)} h)</h4>`;
     timeEntries.forEach(e => {
-      const { rate, currency: cur } = getClientRate(e.projectId);
       const sec = durationSec(e.start, e.end);
-      const amt = (sec / 3600) * rate;
+      const amt = lineAmt('entry', e);
       html += `<div class="invoice-line">
         <span>${isoDate(e.start)} · ${esc(e.note) || 'No description'} · ${fmtDuration(sec)}</span>
-        <span>${amt > 0 ? fmtMoney(amt, cur) : '—'}</span>
+        <span>${amt > 0 ? fmtMoney(amt, inv.currency) : '—'}</span>
       </div>`;
     });
     html += '</div>';
@@ -1550,21 +1912,29 @@ function openInvoiceDetail(id) {
   if (expItems.length) {
     html += `<div class="invoice-detail-section"><h4>Expenses</h4>`;
     expItems.forEach(exp => {
+      const amt = lineAmt('expense', exp);
+      const orig = exp.currency !== inv.currency ? ` <span style="color:var(--text3)">(${fmtMoney(exp.amount, exp.currency)})</span>` : '';
       html += `<div class="invoice-line">
-        <span>${exp.date} · ${CATEGORY_ICONS[exp.category] || ''} ${esc(exp.description) || 'Expense'}</span>
-        <span>${fmtMoney(exp.amount, exp.currency)}</span>
+        <span>${exp.date} · ${CATEGORY_ICONS[exp.category] || ''} ${esc(exp.description) || 'Expense'}${orig}</span>
+        <span>${fmtMoney(amt, inv.currency)}</span>
       </div>`;
     });
     html += '</div>';
   }
 
+  if (inv.vatPct) {
+    html += `<div class="invoice-line"><span>Subtotal</span><span>${fmtMoney(inv.totalNative, inv.currency)}</span></div>
+      <div class="invoice-line"><span>VAT ${inv.vatPct}%</span><span>${fmtMoney(invoiceGrandTotal(inv) - inv.totalNative, inv.currency)}</span></div>`;
+  }
   html += `<div class="invoice-total-line">
     <span>Total</span>
-    <span>${fmtMoney(inv.totalNative, inv.currency)}</span>
+    <span>${fmtMoney(invoiceGrandTotal(inv), inv.currency)}</span>
   </div>`;
   if (inv.note) html += `<div style="color:var(--text3);font-size:13px;margin-top:8px">${esc(inv.note)}</div>`;
-  const markup = data.settings.fxMarkup || 4;
-  html += `<div class="invoice-footnote">Exchange rate: ECB midpoint + ${markup}% conversion buffer</div>`;
+  if (expItems.some(x => x.currency !== inv.currency)) {
+    const markup = data.settings.fxMarkup ?? 4;
+    html += `<div class="invoice-footnote">Exchange rate: ECB midpoint + ${markup}% conversion buffer</div>`;
+  }
 
   body.innerHTML = html;
   showModal('modal-invoice-detail');
@@ -1650,10 +2020,14 @@ function renderInvoiceItems() {
       </div>`;
     }),
     ...clientExpenses.map(exp => {
+      const cur = invoiceCurrency(clientId);
+      const conv = invoiceExpenseAmount(exp, cur);
+      const label = exp.currency === cur ? fmtMoney(exp.amount, cur)
+        : `${fmtMoney(conv, cur)} <span style="color:var(--text3)">(${fmtMoney(exp.amount, exp.currency)})</span>`;
       return `<div class="invoice-item-row">
         <input type="checkbox" class="inv-item-check" data-type="expense" data-id="${exp.id}" ${selectAll ? 'checked' : ''}>
         <span class="invoice-item-desc">${exp.date} · ${CATEGORY_ICONS[exp.category]||''} ${esc(exp.description) || 'Expense'}</span>
-        <span class="invoice-item-amount">${fmtMoney(exp.amount, exp.currency)}</span>
+        <span class="invoice-item-amount">${label}</span>
       </div>`;
     })
   ].join('');
@@ -1662,22 +2036,40 @@ function renderInvoiceItems() {
   updateInvoiceTotal();
 }
 
-function updateInvoiceTotal() {
-  const checks = document.querySelectorAll('.inv-item-check:checked');
+// An invoice is in its client's currency (the currency of the client's hourly rate)
+function invoiceCurrency(clientId) {
+  const c = getClient(clientId);
+  return (c && c.currency) || data.settings.baseCurrency;
+}
+function invoiceExpenseAmount(exp, currency) {
+  return fxConvert(exp.amount, exp.currency, currency, exp.fxSnapshot) ?? exp.amount;
+}
+// Returns { total, lines } where lines maps "entry:<id>" / "expense:<id>" → amount
+function computeInvoiceLines(entryIds, expenseIds, currency) {
+  const lines = {};
   let total = 0;
-  const currency = data.settings.baseCurrency;
-  checks.forEach(cb => {
-    if (cb.dataset.type === 'entry') {
-      const e = data.entries.find(x => x.id === cb.dataset.id);
-      if (e) {
-        const { rate } = getClientRate(e.projectId);
-        if (rate) total += (durationSec(e.start, e.end) / 3600) * rate;
-      }
-    } else {
-      const exp = data.expenses.find(x => x.id === cb.dataset.id);
-      if (exp) total += exp.amount;
-    }
+  entryIds.forEach(id => {
+    const e = data.entries.find(x => x.id === id);
+    if (!e) return;
+    const amt = entryAmount(e);
+    lines['entry:' + id] = amt; total += amt;
   });
+  expenseIds.forEach(id => {
+    const exp = data.expenses.find(x => x.id === id);
+    if (!exp) return;
+    const amt = invoiceExpenseAmount(exp, currency);
+    lines['expense:' + id] = amt; total += amt;
+  });
+  return { total, lines };
+}
+
+function updateInvoiceTotal() {
+  const checks = Array.from(document.querySelectorAll('.inv-item-check:checked'));
+  const currency = invoiceCurrency(document.getElementById('invoice-client').value);
+  const { total } = computeInvoiceLines(
+    checks.filter(c => c.dataset.type === 'entry').map(c => c.dataset.id),
+    checks.filter(c => c.dataset.type === 'expense').map(c => c.dataset.id),
+    currency);
   document.getElementById('invoice-preview-total').innerHTML =
     `<div style="display:flex;justify-content:space-between;align-items:center">
       <span>${checks.length} item(s) selected</span>
@@ -1694,19 +2086,8 @@ function createInvoice() {
 
   if (!entryIds.length && !expenseIds.length) { alert('Select at least one item.'); return; }
 
-  const currency = data.settings.baseCurrency;
-  let total = 0;
-  entryIds.forEach(eid => {
-    const e = data.entries.find(x => x.id === eid);
-    if (e) {
-      const { rate } = getClientRate(e.projectId);
-      if (rate) total += (durationSec(e.start, e.end) / 3600) * rate;
-    }
-  });
-  expenseIds.forEach(eid => {
-    const exp = data.expenses.find(x => x.id === eid);
-    if (exp) total += exp.amount;
-  });
+  const currency = invoiceCurrency(clientId);
+  const { total, lines } = computeInvoiceLines(entryIds, expenseIds, currency);
 
   const year = new Date().getFullYear();
   // Reset counter when the year changes; increment otherwise
@@ -1717,7 +2098,10 @@ function createInvoice() {
   data.settings.invoiceCounter = (data.settings.invoiceCounter || 0) + 1;
   const number = `INV-${year}-${String(data.settings.invoiceCounter).padStart(3,'0')}`;
   const now = isoNow();
-  const inv = { id: uid(), clientId, number, status: 'sent', sentAt: now, paidAt: null, entryIds, expenseIds, totalNative: total, currency, note };
+  const biz = getBusiness();
+  const inv = { id: uid(), clientId, number, status: 'sent', sentAt: now, paidAt: null, entryIds, expenseIds,
+                totalNative: total, currency, lines, note,
+                vatPct: Number(biz.vatPct) || 0, dueDays: Number(biz.dueDays) || 0 };
   data.invoices.push(inv);
 
   entryIds.forEach(eid => {
@@ -1733,6 +2117,275 @@ function createInvoice() {
   renderInvoices();
   renderAll();
   save();
+}
+
+// ── Invoice PDF ───────────────────────────────────────────────────────────────
+function invoiceGrandTotal(inv) {
+  return (inv.totalNative || 0) * (1 + (Number(inv.vatPct) || 0) / 100);
+}
+
+function fmtMoneyExact(amount, currency) {
+  return `${currSym(currency)} ${(amount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function addDaysISO(iso, days) {
+  const d = new Date(iso.slice(0, 10) + 'T00:00:00');
+  d.setDate(d.getDate() + days);
+  return localISODate(d);
+}
+
+// Line items for the PDF. mode 'entries' = one line per time entry,
+// 'project' = one line per project (hours summed).
+function invoicePdfLines(inv, mode) {
+  const stored = (type, item, fallback) => {
+    const v = inv.lines && inv.lines[type + ':' + item.id];
+    return v != null ? v : fallback;
+  };
+  const entries = (inv.entryIds || []).map(id => data.entries.find(e => e.id === id)).filter(Boolean)
+    .sort((a, b) => a.start < b.start ? -1 : 1);
+  const expenses = (inv.expenseIds || []).map(id => data.expenses.find(e => e.id === id)).filter(Boolean)
+    .sort((a, b) => a.date < b.date ? -1 : 1);
+
+  const time = [];
+  if (mode === 'project') {
+    const groups = new Map();
+    entries.forEach(e => {
+      const key = e.projectId || '__none__';
+      if (!groups.has(key)) groups.set(key, { sec: 0, amount: 0, from: isoDate(e.start), to: isoDate(e.start) });
+      const g = groups.get(key);
+      g.sec += durationSec(e.start, e.end);
+      g.amount += stored('entry', e, entryAmount(e));
+      g.to = isoDate(e.start);
+    });
+    groups.forEach((g, pid) => {
+      const p = getProject(pid);
+      const hours = g.sec / 3600;
+      time.push({
+        date: g.from === g.to ? fmtDate(g.from) : `${fmtDate(g.from)} – ${fmtDate(g.to)}`,
+        desc: p ? p.name : 'Other work',
+        hours, rate: hours ? g.amount / hours : 0, amount: g.amount
+      });
+    });
+  } else {
+    entries.forEach(e => {
+      const hours = durationSec(e.start, e.end) / 3600;
+      const amount = stored('entry', e, entryAmount(e));
+      const p = getProject(e.projectId);
+      time.push({
+        date: fmtDate(isoDate(e.start)),
+        desc: e.note || (p ? p.name : 'Work'),
+        sub: e.note && p ? p.name : '',
+        hours, rate: hours ? amount / hours : 0, amount
+      });
+    });
+  }
+
+  const exp = expenses.map(x => ({
+    date: fmtDate(x.date),
+    desc: x.description || 'Expense',
+    sub: x.currency !== inv.currency ? `${fmtMoneyExact(x.amount, x.currency)} converted` : '',
+    amount: stored('expense', x, fxConvert(x.amount, x.currency, inv.currency, x.fxSnapshot) ?? x.amount)
+  }));
+  return { time, exp, totalHours: totalEntrySec(entries) / 3600 };
+}
+
+// Self-contained HTML of the invoice page (A4 width = 794 CSS px).
+// Rows/blocks marked .pdf-keep are never split across PDF pages.
+function buildInvoiceHTML(inv, mode = 'entries') {
+  const biz = getBusiness();
+  const client = getClient(inv.clientId);
+  const cur = inv.currency;
+  const { time, exp, totalHours } = invoicePdfLines(inv, mode);
+  const vat = Number(inv.vatPct) || 0;
+  const sub = inv.totalNative || 0;
+  const issue = inv.sentAt ? inv.sentAt.slice(0, 10) : localISODate();
+  const dueDays = inv.dueDays != null ? Number(inv.dueDays) : Number(biz.dueDays) || 0;
+  const nl = s => esc(s).replace(/\n/g, '<br>');
+  const money = a => fmtMoneyExact(a, cur);
+
+  const timeRows = time.map(r => `<tr class="pdf-keep">
+      <td class="c-date">${esc(r.date)}</td>
+      <td class="c-desc" dir="auto">${esc(r.desc)}${r.sub ? `<div class="sub" dir="auto">${esc(r.sub)}</div>` : ''}</td>
+      <td class="c-num">${r.hours.toFixed(2)}</td>
+      <td class="c-num">${r.rate ? money(r.rate) : '—'}</td>
+      <td class="c-num">${money(r.amount)}</td>
+    </tr>`).join('');
+  const expRows = exp.map(r => `<tr class="pdf-keep">
+      <td class="c-date">${esc(r.date)}</td>
+      <td class="c-desc" dir="auto">${esc(r.desc)}${r.sub ? `<div class="sub">${esc(r.sub)}</div>` : ''}</td>
+      <td class="c-num"></td><td class="c-num"></td>
+      <td class="c-num">${money(r.amount)}</td>
+    </tr>`).join('');
+
+  return `<div class="inv-pdf">
+  <style>
+    .inv-pdf { width: 794px; box-sizing: border-box; padding: 56px 56px 40px; background: #fff; color: #1f1f24;
+               font-family: 'Segoe UI', Arial, 'Helvetica Neue', sans-serif; font-size: 13px; line-height: 1.45; }
+    .inv-pdf * { box-sizing: border-box; }
+    .inv-pdf .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
+    .inv-pdf .biz-name { font-size: 20px; font-weight: 700; }
+    .inv-pdf .muted { color: #6b6b76; }
+    .inv-pdf .title { text-align: right; }
+    .inv-pdf .title h1 { margin: 0; font-size: 30px; letter-spacing: 1px; color: #f97316; font-weight: 700; }
+    .inv-pdf .meta { margin-top: 8px; border-collapse: collapse; margin-left: auto; }
+    .inv-pdf .meta td { padding: 1px 0 1px 14px; text-align: right; }
+    .inv-pdf .meta td:first-child { color: #6b6b76; }
+    .inv-pdf .bill { margin-top: 32px; }
+    .inv-pdf .label { font-size: 11px; text-transform: uppercase; letter-spacing: .8px; color: #6b6b76; margin-bottom: 4px; }
+    .inv-pdf .client-name { font-size: 15px; font-weight: 600; }
+    .inv-pdf table.items { width: 100%; border-collapse: collapse; margin-top: 28px; }
+    .inv-pdf table.items th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .6px;
+                              color: #6b6b76; border-bottom: 2px solid #1f1f24; padding: 8px 6px; }
+    .inv-pdf table.items td { padding: 9px 6px; border-bottom: 1px solid #e6e6ea; vertical-align: top; }
+    .inv-pdf .c-date { width: 118px; white-space: nowrap; }
+    .inv-pdf .c-num { text-align: right; white-space: nowrap; width: 92px; }
+    .inv-pdf th.c-num { text-align: right; }
+    .inv-pdf .sub { color: #6b6b76; font-size: 11.5px; }
+    .inv-pdf .section-row td { font-weight: 600; background: #f6f6f8; }
+    .inv-pdf .totals { margin-top: 18px; margin-left: auto; width: 300px; border-collapse: collapse; }
+    .inv-pdf .totals td { padding: 5px 6px; text-align: right; }
+    .inv-pdf .totals td:first-child { color: #6b6b76; }
+    .inv-pdf .totals .grand td { border-top: 2px solid #1f1f24; font-size: 16px; font-weight: 700; color: #1f1f24; padding-top: 9px; }
+    .inv-pdf .notes { margin-top: 32px; display: flex; gap: 32px; }
+    .inv-pdf .notes > div { flex: 1; }
+    .inv-pdf .footer { margin-top: 36px; padding-top: 12px; border-top: 1px solid #e6e6ea; color: #6b6b76; font-size: 11.5px; text-align: center; }
+    .inv-pdf .stamp { display: inline-block; margin-top: 10px; padding: 4px 14px; border: 2px solid #1a9c5b; color: #1a9c5b;
+                      font-weight: 700; letter-spacing: 2px; border-radius: 4px; }
+  </style>
+
+  <div class="top pdf-keep">
+    <div dir="auto">
+      <div class="biz-name">${esc(biz.name) || 'Your Business Name'}</div>
+      ${biz.taxId ? `<div class="muted">Tax ID: ${esc(biz.taxId)}</div>` : ''}
+      ${biz.address ? `<div class="muted">${nl(biz.address)}</div>` : ''}
+      ${biz.contact ? `<div class="muted">${nl(biz.contact)}</div>` : ''}
+    </div>
+    <div class="title">
+      <h1 dir="auto">${esc(biz.title || 'Invoice')}</h1>
+      <table class="meta">
+        <tr><td>Number</td><td><strong>${esc(inv.number)}</strong></td></tr>
+        <tr><td>Date</td><td>${fmtDate(issue)}</td></tr>
+        ${dueDays ? `<tr><td>Due</td><td>${fmtDate(addDaysISO(issue, dueDays))}</td></tr>` : ''}
+      </table>
+      ${inv.status === 'paid' ? `<div class="stamp">PAID${inv.paidAt ? ' · ' + fmtDate(inv.paidAt.slice(0, 10)) : ''}</div>` : ''}
+    </div>
+  </div>
+
+  <div class="bill pdf-keep" dir="auto">
+    <div class="label">Bill to</div>
+    <div class="client-name">${client ? esc(client.name) : '—'}</div>
+    ${client && client.billingInfo ? `<div class="muted">${nl(client.billingInfo)}</div>` : ''}
+  </div>
+
+  <table class="items">
+    <thead><tr class="pdf-keep">
+      <th class="c-date">Date</th><th>Description</th>
+      <th class="c-num">Hours</th><th class="c-num">Rate</th><th class="c-num">Amount</th>
+    </tr></thead>
+    <tbody>
+      ${timeRows}
+      ${time.length ? `<tr class="section-row pdf-keep"><td></td><td>Total time</td><td class="c-num">${totalHours.toFixed(2)}</td><td></td><td></td></tr>` : ''}
+      ${exp.length ? `<tr class="section-row pdf-keep"><td></td><td>Expenses</td><td></td><td></td><td></td></tr>${expRows}` : ''}
+    </tbody>
+  </table>
+
+  <table class="totals pdf-keep">
+    ${vat ? `<tr><td>Subtotal</td><td>${money(sub)}</td></tr><tr><td>VAT ${vat}%</td><td>${money(sub * vat / 100)}</td></tr>` : ''}
+    <tr class="grand"><td>Total ${esc(cur)}</td><td>${money(sub * (1 + vat / 100))}</td></tr>
+  </table>
+
+  ${(inv.note || biz.payment) ? `<div class="notes pdf-keep">
+    ${biz.payment ? `<div dir="auto"><div class="label">Payment details</div>${nl(biz.payment)}</div>` : ''}
+    ${inv.note ? `<div dir="auto"><div class="label">Notes</div>${nl(inv.note)}</div>` : ''}
+  </div>` : ''}
+
+  ${biz.footer ? `<div class="footer pdf-keep" dir="auto">${nl(biz.footer)}</div>` : ''}
+</div>`;
+}
+
+// Choose page cut points (CSS px) so no .pdf-keep block is split.
+// firstUsable / nextUsable = content height available on page 1 / later pages.
+function computePageSlices(totalHeight, keepBottoms, firstUsable, nextUsable) {
+  const bottoms = [...new Set(keepBottoms)].sort((a, b) => a - b);
+  const slices = [];
+  let y = 0;
+  while (y < totalHeight - 1) {
+    const limit = y + (slices.length ? nextUsable : firstUsable);
+    let end;
+    if (limit >= totalHeight) end = totalHeight;
+    else {
+      const fit = bottoms.filter(b => b > y + 1 && b <= limit);
+      end = fit.length ? fit[fit.length - 1] : limit;   // block taller than a page: hard cut
+    }
+    slices.push([y, end]);
+    y = end;
+  }
+  return slices;
+}
+
+// Render an HTML page (794px wide, .pdf-keep blocks kept whole) to a paginated A4 PDF.
+async function renderHtmlToPDF(html, filename, footerLabel, btnId) {
+  if (!window.jspdf || typeof html2canvas !== 'function') {
+    alert('PDF tools could not be loaded (are you offline?). Reload the page and try again.');
+    return;
+  }
+  const btn = btnId ? document.getElementById(btnId) : null;
+  const btnText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
+  const host = document.createElement('div');
+  host.style.cssText = 'position:fixed;left:-10000px;top:0;width:794px;background:#fff;';
+  host.innerHTML = html;
+  document.body.appendChild(host);
+  try {
+    const page = host.firstElementChild;
+    await (document.fonts ? document.fonts.ready : Promise.resolve());
+    const top = page.getBoundingClientRect().top;
+    const keep = Array.from(page.querySelectorAll('.pdf-keep')).map(el => el.getBoundingClientRect().bottom - top);
+    const totalH = page.scrollHeight;
+
+    const SCALE = 2;
+    const canvas = await html2canvas(page, { scale: SCALE, backgroundColor: '#ffffff', useCORS: true, logging: false });
+
+    const { jsPDF } = window.jspdf;
+    const pdf = new jsPDF('p', 'pt', 'a4');
+    const pageW = pdf.internal.pageSize.getWidth();
+    const pageH = pdf.internal.pageSize.getHeight();
+    const ptPerPx = pageW / 794;
+    const pagePx = pageH / ptPerPx;          // ≈1123 CSS px per A4 page
+    const MARGIN = 40;                        // px top/bottom on continuation pages
+    const FOOT = 28;                          // px reserved for the page number
+    const slices = computePageSlices(totalH, keep, pagePx - FOOT, pagePx - MARGIN - FOOT);
+
+    slices.forEach(([y0, y1], i) => {
+      if (i) pdf.addPage();
+      const part = document.createElement('canvas');
+      part.width = canvas.width;
+      part.height = Math.max(1, Math.round((y1 - y0) * SCALE));
+      part.getContext('2d').drawImage(canvas, 0, Math.round(y0 * SCALE), canvas.width, part.height, 0, 0, canvas.width, part.height);
+      const offset = i ? MARGIN * ptPerPx : 0;
+      pdf.addImage(part.toDataURL('image/jpeg', 0.92), 'JPEG', 0, offset, pageW, (y1 - y0) * ptPerPx);
+      if (slices.length > 1) {
+        pdf.setFontSize(8);
+        pdf.setTextColor(140);
+        pdf.text(`${footerLabel} · Page ${i + 1} of ${slices.length}`, pageW / 2, pageH - 14, { align: 'center' });
+      }
+    });
+    pdf.save(filename);
+  } catch (e) {
+    alert('PDF export failed: ' + (e && e.message ? e.message : e));
+  } finally {
+    host.remove();
+    if (btn) { btn.disabled = false; btn.textContent = btnText; }
+  }
+}
+
+async function downloadInvoicePDF(id, mode) {
+  const inv = data.invoices.find(i => i.id === id);
+  if (!inv) return;
+  const client = getClient(inv.clientId);
+  const safe = s => String(s || '').replace(/[\\/:*?"<>|]+/g, '').trim();
+  await renderHtmlToPDF(buildInvoiceHTML(inv, mode),
+    `${safe(inv.number)}${client ? ' - ' + safe(client.name) : ''}.pdf`, inv.number, 'invoice-pdf-btn');
 }
 
 // ── Settings ──────────────────────────────────────────────────────────────────
@@ -1763,6 +2416,9 @@ function renderSettings() {
   const lastFetch = localStorage.getItem('fx_last_fetch');
   const lfEl = document.getElementById('last-rate-fetch');
   if (lfEl) lfEl.textContent = lastFetch || '—';
+
+  const biz = getBusiness();
+  document.querySelectorAll('[data-biz]').forEach(el => { el.value = biz[el.dataset.biz] ?? ''; });
 
   renderClientsList();
   renderProjectsList();
@@ -1852,8 +2508,8 @@ function renderFavorites() {
 function handleCSVImport(file) {
   const reader = new FileReader();
   reader.onload = e => {
-    const text = e.target.result;
-    const lines = text.split('\n').filter(l => l.trim());
+    const text = e.target.result.replace(/^\uFEFF/, '');   // strip BOM
+    const lines = splitCSVLines(text).filter(l => l.trim());
     if (lines.length < 2) { alert('CSV appears empty.'); return; }
     const headers = parseCSVRow(lines[0]);
     const rows = lines.slice(1).map(l => {
@@ -1928,6 +2584,22 @@ function confirmImport() {
   renderAll();
   save();
   alert(`Imported ${imp.entries.length} entries successfully.`);
+}
+
+// Split CSV text into records, keeping newlines that are inside quoted fields
+function splitCSVLines(text) {
+  const out = [];
+  let cur = '', inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') inQuotes = !inQuotes;   // "" toggles twice → no net change
+    if ((ch === '\n' || ch === '\r') && !inQuotes) {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      out.push(cur); cur = '';
+    } else cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
 }
 
 function parseCSVRow(row) {
@@ -2015,8 +2687,8 @@ function bindEvents() {
     if (!data.runningEntry) return;
     openProjectPicker(projectId => {
       data.runningEntry.projectId = projectId;
-      saveLocal();
       showRunningBar();
+      save();
     });
   });
 
@@ -2039,8 +2711,8 @@ function bindEvents() {
     // Use same local-time ISO format as isoNow() to stay consistent
     data.runningEntry.start = new Date(updated - updated.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
     localStorage.setItem('running_start', data.runningEntry.start);
-    saveLocal();
     updateRunningDisplay();
+    save();
   });
 
   // Project picker for timer
@@ -2062,8 +2734,11 @@ function bindEvents() {
   // Entry modal save/delete
   document.getElementById('entry-save-btn').addEventListener('click', saveEntry);
   document.getElementById('entry-delete-btn').addEventListener('click', () => deleteEntry(pendingEntryEdit));
-  document.getElementById('entry-start').addEventListener('change', updateEntryDuration);
-  document.getElementById('entry-end').addEventListener('change', updateEntryDuration);
+  ['input', 'change'].forEach(ev => {
+    document.getElementById('entry-start').addEventListener(ev, updateEntryDuration);
+    document.getElementById('entry-end').addEventListener(ev, updateEntryDuration);
+  });
+  document.getElementById('entry-date').addEventListener('change', onEntryDateChange);
 
   // Expense modal save/delete
   document.getElementById('expense-save-btn').addEventListener('click', saveExpense);
@@ -2133,6 +2808,7 @@ function bindEvents() {
   // Exports
   document.getElementById('export-csv-btn').addEventListener('click', exportCSV);
   document.getElementById('export-pdf-btn').addEventListener('click', exportPDF);
+  document.getElementById('export-timesheet-btn').addEventListener('click', exportTimesheetPDF);
 
   // Invoice
   document.getElementById('new-invoice-btn').addEventListener('click', openNewInvoiceModal);
@@ -2141,6 +2817,19 @@ function bindEvents() {
   document.getElementById('invoice-create-btn').addEventListener('click', createInvoice);
   document.getElementById('invoice-mark-paid-btn').addEventListener('click', markInvoicePaid);
   document.getElementById('invoice-delete-btn-detail').addEventListener('click', () => deleteInvoice(pendingInvoiceId));
+  document.getElementById('invoice-pdf-btn').addEventListener('click', () =>
+    downloadInvoicePDF(pendingInvoiceId, document.getElementById('invoice-pdf-mode').value));
+
+  // Business details (invoice PDF)
+  document.querySelectorAll('[data-biz]').forEach(el => {
+    el.addEventListener('change', () => {
+      const biz = getBusiness();
+      const numeric = el.type === 'number';
+      biz[el.dataset.biz] = numeric ? (parseFloat(el.value) || 0) : el.value.trim();
+      data.settings.business = biz;
+      save();
+    });
+  });
 
   // Invoice filters
   document.querySelectorAll('.inv-filter-btn').forEach(btn => {
@@ -2167,6 +2856,9 @@ function bindEvents() {
   document.getElementById('dropbox-disconnect-btn').addEventListener('click', () => {
     if (!confirm('Disconnect Dropbox?')) return;
     localStorage.removeItem('dropbox_token');
+    localStorage.removeItem('dropbox_refresh_token');
+    localStorage.removeItem('dropbox_token_expires_at');
+    localStorage.removeItem('dropbox_verifier');
     dropboxClient = null;
     data.settings.dropboxConnected = false;
     saveLocal();
@@ -2191,7 +2883,8 @@ function bindEvents() {
 
   // Import data file
   document.getElementById('load-data-file-btn').addEventListener('click', () => {
-    if (!confirm('This will replace all current data with the selected JSON file. Continue?')) return;
+    const where = dropboxClient ? ' on ALL devices synced through Dropbox' : '';
+    if (!confirm(`This will replace all current data${where} with the selected JSON file. Continue?`)) return;
     loadDataFile();
   });
   document.getElementById('load-data-file-input').addEventListener('change', e => {
@@ -2217,6 +2910,18 @@ function bindEvents() {
   });
   document.getElementById('import-confirm-btn').addEventListener('click', confirmImport);
 
+  // Keyboard shortcuts: S = start/stop timer, N = new entry, Esc = close modal
+  document.addEventListener('keydown', e => {
+    const openModal = document.querySelector('.modal:not(.hidden)');
+    if (e.key === 'Escape') { if (openModal) closeModal(openModal.id); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey || openModal) return;
+    const t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+    const k = e.key.toLowerCase();
+    if (k === 's') { e.preventDefault(); data.runningEntry ? stopTimer() : startTimer(); }
+    else if (k === 'n') { e.preventDefault(); openEntryModal(null); }
+  });
+
   // Warn on close if timer running
   window.addEventListener('beforeunload', e => {
     if (data.runningEntry) { e.preventDefault(); e.returnValue = 'Timer is still running!'; }
@@ -2229,14 +2934,14 @@ function bindEvents() {
 
   // Pull latest data from Dropbox when tab becomes visible again
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && dropboxClient && !data.runningEntry) {
+    if (!document.hidden && dropboxClient) {
       dropboxSync('read');
     }
   });
 
   // Auto-pull from Dropbox every 60 seconds (keeps devices in sync)
   setInterval(() => {
-    if (!document.hidden && dropboxClient && !data.runningEntry) {
+    if (!document.hidden && dropboxClient) {
       dropboxSync('read');
     }
   }, 60_000);
@@ -2250,7 +2955,7 @@ async function init() {
   await handleDropboxCallback();
 
   // Pull fresh data from Dropbox on every page load (keeps devices in sync)
-  if (dropboxClient && !data.runningEntry) {
+  if (dropboxClient) {
     await dropboxSync('read');
   }
 
@@ -2297,9 +3002,9 @@ function applyDataFile(sample) {
   if (sample.favorites) data.favorites = sample.favorites;
   if (sample.settings)  data.settings  = Object.assign(data.settings, sample.settings);
   localStorage.setItem('timetracker_data_loaded', '1');
-  saveLocal();
   renderAll();
   renderSettings();
+  save();   // syncs the replacement (also to other devices when Dropbox is connected)
   const statusEl = document.getElementById('load-data-status');
   if (statusEl) statusEl.textContent = `✓ Loaded ${data.entries.length} entries`;
 }

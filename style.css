@@ -1213,3 +1213,52 @@ input[type="date"], input[type="datetime-local"] { color-scheme: dark; }
   cursor: pointer;
 }
 .dp-close:hover { border-color: var(--danger); color: var(--danger); }
+
+/* Entry modal: end-before-start warning */
+.duration-display.invalid { color: var(--danger); font-size: 1.1rem; }
+.form-input.invalid { border-color: var(--danger); }
+
+/* Read-only notice for items that are on an invoice */
+.lock-info {
+  background: var(--bg3);
+  border: 1px solid var(--warning);
+  color: var(--warning);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.form-input:disabled, .form-select:disabled { opacity: 0.6; cursor: not-allowed; }
+
+/* Toast with Undo */
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 76px;               /* above the mobile bottom nav */
+  transform: translateX(-50%);
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  background: var(--bg3);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 16px;
+  font-size: 14px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
+}
+
+.toast-undo {
+  background: none;
+  border: none;
+  color: var(--accent);
+  font-weight: 600;
+  cursor: pointer;
+  font-size: 14px;
+}
+@media (min-width: 768px) { .toast { bottom: 24px; } }
+
+/* Invoice PDF bar */
+.invoice-pdf-bar { display: flex; gap: 10px; align-items: center; justify-content: flex-end; }
+.invoice-pdf-bar .form-select { width: auto; }
+textarea.form-input { resize: vertical; font-family: inherit; }

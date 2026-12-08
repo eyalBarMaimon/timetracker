@@ -160,6 +160,21 @@ const factory = new Function(
   __nsExport.toggleProjectArchive = toggleProjectArchive;
   __nsExport.bumpChangeSeq       = () => { changeSeq++; };
   __nsExport.resetSyncQueue      = () => { writeQueued = false; };
+  __nsExport.fxConvert           = fxConvert;
+  __nsExport.entryAmount         = entryAmount;
+  __nsExport.localISODate        = localISODate;
+  __nsExport.splitCSVLines       = splitCSVLines;
+  __nsExport.getReportRange      = getReportRange;
+  __nsExport.computeInvoiceLines = computeInvoiceLines;
+  __nsExport.invoiceCurrency     = invoiceCurrency;
+  __nsExport.computePageSlices   = computePageSlices;
+  __nsExport.buildInvoiceHTML    = buildInvoiceHTML;
+  __nsExport.invoicePdfLines     = invoicePdfLines;
+  __nsExport.invoiceGrandTotal   = invoiceGrandTotal;
+  __nsExport.buildTimesheetHTML  = buildTimesheetHTML;
+  __nsExport.timesheetDays       = timesheetDays;
+  __nsExport.clockTimeRel        = clockTimeRel;
+  __nsExport.fmtHM               = fmtHM;
 `);
 
 factory(
@@ -183,6 +198,10 @@ const {
   dropboxSync, getSyncInProgress, setSyncInProgress, setDropboxClient,
   mergeData, bumpChangeSeq, resetSyncQueue,
   activeProjects, toggleProjectArchive,
+  fxConvert, entryAmount, localISODate, splitCSVLines, getReportRange,
+  computeInvoiceLines, invoiceCurrency,
+  computePageSlices, buildInvoiceHTML, invoicePdfLines, invoiceGrandTotal,
+  buildTimesheetHTML, timesheetDays, clockTimeRel, fmtHM,
 } = ns;
 
 // ─── test helpers ─────────────────────────────────────────────────────────────
@@ -1100,5 +1119,182 @@ describe('project archive', () => {
 
   test('unknown id does not throw', () => {
     assert.doesNotThrow(() => toggleProjectArchive('nope'));
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 13. v1.3 FIXES — currencies, billable amounts, local dates, CSV, invoices
+// ═════════════════════════════════════════════════════════════════════════════
+describe('fxConvert() – any currency pair', () => {
+  // 1 ILS = 0.27 USD, 0.25 EUR
+  const snap = { base: 'ILS', markupPct: 0, rates: { USD: 0.27, EUR: 0.25 } };
+  beforeEach(() => freshData());
+
+  test('same currency → unchanged, no markup', () =>
+    assert.equal(fxConvert(100, 'USD', 'USD', { ...snap, markupPct: 4 }), 100));
+  test('base → other', () =>
+    assert.ok(Math.abs(fxConvert(100, 'ILS', 'USD', snap) - 27) < 1e-9));
+  test('other → base', () =>
+    assert.ok(Math.abs(fxConvert(27, 'USD', 'ILS', snap) - 100) < 1e-9));
+  test('cross rate between two non-base currencies', () =>
+    assert.ok(Math.abs(fxConvert(27, 'USD', 'EUR', snap) - 25) < 1e-9));
+  test('markup applied on real conversions', () =>
+    assert.ok(Math.abs(fxConvert(100, 'ILS', 'USD', { ...snap, markupPct: 4 }) - 28.08) < 1e-9));
+  test('unknown currency → null (caller decides fallback)', () =>
+    assert.equal(fxConvert(100, 'ILS', 'XYZ', snap), null));
+  test('0% markup setting is respected (not replaced by 4%)', () => {
+    getData().settings.fxMarkup = 0;
+    const s = { base: 'ILS', rates: { USD: 0.27 } };   // no markupPct on snapshot
+    assert.ok(Math.abs(fxConvert(100, 'ILS', 'USD', s) - 27) < 1e-9);
+  });
+});
+
+describe('entryAmount() – billable only', () => {
+  beforeEach(() => {
+    freshData();
+    getData().clients  = [makeClient({ hourlyRate: 100 })];
+    getData().projects = [makeProject()];
+  });
+  test('billable 2h × 100 = 200', () => assert.equal(entryAmount(makeEntry()), 200));
+  test('non-billable → 0', () => assert.equal(entryAmount(makeEntry({ billable: false })), 0));
+  test('no project/rate → 0', () => assert.equal(entryAmount(makeEntry({ projectId: null })), 0));
+});
+
+describe('localISODate() / getReportRange() – local dates, not UTC', () => {
+  test('formats local Y-M-D', () =>
+    assert.equal(localISODate(new Date(2026, 9, 1, 0, 30)), '2026-10-01'));
+  test('last-month covers the full previous calendar month', () => {
+    freshData();
+    setReportRange({ preset: 'last-month', start: null, end: null });
+    const { start, end } = getReportRange();
+    const t = new Date();
+    const lm = new Date(t.getFullYear(), t.getMonth() - 1, 1);
+    const last = new Date(t.getFullYear(), t.getMonth(), 0).getDate();
+    assert.equal(start, localISODate(lm));
+    assert.equal(end, `${start.slice(0, 7)}-${String(last).padStart(2, '0')}`);
+  });
+});
+
+describe('splitCSVLines()', () => {
+  test('keeps newlines inside quoted fields', () => {
+    const rows = splitCSVLines('a,b\r\n"line1\nline2",x\n3,4\n');
+    assert.deepEqual(rows, ['a,b', '"line1\nline2",x', '3,4']);
+  });
+  test('escaped quotes do not break quoting', () => {
+    assert.deepEqual(splitCSVLines('"say ""hi""\nthere",1\n2,3'), ['"say ""hi""\nthere",1', '2,3']);
+  });
+});
+
+describe('Invoices – one currency (the client\'s)', () => {
+  beforeEach(() => {
+    freshData();
+    const d = getData();
+    d.settings.baseCurrency = 'ILS';
+    d.clients  = [makeClient({ hourlyRate: 50, currency: 'USD' })];
+    d.projects = [makeProject()];
+    d.entries  = [makeEntry()];                       // 2h × $50 = $100
+    d.expenses = [makeExpense({ amount: 370, currency: 'ILS',
+      fxSnapshot: { base: 'ILS', markupPct: 0, rates: { USD: 0.27 } } })];   // ₪370 ≈ $99.90
+  });
+  test('invoice currency = client currency', () => assert.equal(invoiceCurrency('c1'), 'USD'));
+  test('expense converted into invoice currency, lines stored', () => {
+    const { total, lines } = computeInvoiceLines(['e1'], ['x1'], 'USD');
+    assert.equal(lines['entry:e1'], 100);
+    assert.ok(Math.abs(lines['expense:x1'] - 99.9) < 1e-9);
+    assert.ok(Math.abs(total - 199.9) < 1e-9);
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 14. INVOICE PDF
+// ═════════════════════════════════════════════════════════════════════════════
+describe('computePageSlices()', () => {
+  test('fits on one page', () =>
+    assert.deepEqual(computePageSlices(800, [100, 500, 800], 1000, 900), [[0, 800]]));
+  test('cuts at the last row that fits, never inside a row', () =>
+    assert.deepEqual(computePageSlices(2000, [300, 950, 1050, 1800, 2000], 1000, 900),
+      [[0, 950], [950, 1800], [1800, 2000]]));
+  test('block taller than a page gets a hard cut instead of looping', () =>
+    assert.deepEqual(computePageSlices(2500, [2500], 1000, 1000), [[0, 1000], [1000, 2000], [2000, 2500]]));
+});
+
+describe('Invoice PDF content', () => {
+  beforeEach(() => {
+    freshData();
+    const d = getData();
+    d.settings.business = { name: 'Eyal <Dev>', taxId: '123', vatPct: 18, dueDays: 30, title: 'חשבונית' };
+    d.clients  = [makeClient({ hourlyRate: 100, currency: 'ILS', billingInfo: 'Acme Ltd\nTel Aviv' })];
+    d.projects = [makeProject()];
+    d.entries  = [
+      makeEntry({ id: 'e1', note: 'Design', start: '2025-01-15T08:00:00', end: '2025-01-15T10:00:00' }),   // 2h
+      makeEntry({ id: 'e2', note: 'Build',  start: '2025-01-16T08:00:00', end: '2025-01-16T09:30:00' }),   // 1.5h
+    ];
+    d.invoices = [{ id: 'i1', clientId: 'c1', number: 'INV-2025-001', status: 'paid', sentAt: '2025-01-20T10:00:00',
+      paidAt: '2025-02-01T10:00:00', entryIds: ['e1', 'e2'], expenseIds: [], totalNative: 350, currency: 'ILS',
+      lines: { 'entry:e1': 200, 'entry:e2': 150 }, vatPct: 18, dueDays: 30, note: '' }];
+  });
+
+  test('grand total includes VAT', () => assert.ok(Math.abs(invoiceGrandTotal(getData().invoices[0]) - 413) < 1e-9));
+  test('per-entry lines use stored amounts', () => {
+    const { time, totalHours } = invoicePdfLines(getData().invoices[0], 'entries');
+    assert.equal(time.length, 2);
+    assert.deepEqual(time.map(t => t.amount), [200, 150]);
+    assert.equal(totalHours, 3.5);
+  });
+  test('grouped by project → one line with summed hours', () => {
+    const { time } = invoicePdfLines(getData().invoices[0], 'project');
+    assert.equal(time.length, 1);
+    assert.equal(time[0].hours, 3.5);
+    assert.equal(time[0].amount, 350);
+    assert.equal(time[0].rate, 100);
+  });
+  test('HTML: escapes names, shows VAT, due date, paid stamp, billing info', () => {
+    const html = buildInvoiceHTML(getData().invoices[0]);
+    assert.ok(html.includes('Eyal &lt;Dev&gt;'));
+    assert.ok(!html.includes('Eyal <Dev>'));
+    assert.ok(html.includes('VAT 18%'));
+    assert.ok(html.includes('413.00'));
+    assert.ok(html.includes('19/02/2025'));        // 20/01 + 30 days
+    assert.ok(html.includes('PAID'));
+    assert.ok(html.includes('Acme Ltd<br>Tel Aviv'));
+    assert.ok(html.includes('חשבונית'));
+  });
+});
+
+describe('Detailed timesheet', () => {
+  beforeEach(() => {
+    freshData();
+    const d = getData();
+    d.clients  = [makeClient()];
+    d.projects = [makeProject()];
+    d.entries  = [
+      makeEntry({ id: 'e2', note: 'Build <api>', start: '2025-01-15T13:00:00', end: '2025-01-15T14:30:00' }),
+      makeEntry({ id: 'e1', note: 'תכנון',       start: '2025-01-15T08:05:00', end: '2025-01-15T10:00:00' }),
+      makeEntry({ id: 'e3', note: 'Night',       start: '2025-01-16T23:00:00', end: '2025-01-17T01:15:00' }),
+    ];
+  });
+
+  test('end time shows +1d when crossing midnight', () => {
+    assert.equal(clockTimeRel('2025-01-16T23:00:00', '2025-01-17T01:15:00'), '01:15 (+1d)');
+    assert.equal(clockTimeRel('2025-01-16T08:00:00', '2025-01-16T09:00:00'), '09:00');
+  });
+  test('fmtHM rounds to minutes', () => {
+    assert.equal(fmtHM(6900), '1:55');
+    assert.equal(fmtHM(29), '0:00');
+  });
+  test('rows sorted by start, grouped by day with daily totals', () => {
+    const days = timesheetDays(getData().entries);
+    assert.deepEqual(days.map(d => d.date), ['2025-01-15', '2025-01-16']);
+    assert.deepEqual(days[0].rows.map(r => [r.start, r.end]), [['08:05', '10:00'], ['13:00', '14:30']]);
+    assert.equal(days[0].sec, 6900 + 5400);
+  });
+  test('HTML has start/end times, escaped descriptions, totals', () => {
+    const html = buildTimesheetHTML(getData().entries, { period: '01/01/2025 – 31/01/2025', client: 'Acme', project: '' });
+    assert.ok(html.includes('08:05') && html.includes('14:30') && html.includes('01:15 (+1d)'));
+    assert.ok(html.includes('Build &lt;api&gt;'));
+    assert.ok(html.includes('תכנון'));
+    assert.ok(html.includes('Total 15/01/2025'));
+    assert.ok(html.includes('5:40 h'));          // 1:55 + 1:30 + 2:15
+    assert.ok(html.includes('5.67 h'));
   });
 });
